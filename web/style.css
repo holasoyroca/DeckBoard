@@ -1285,3 +1285,63 @@ body {
 .space-legend-compat::before {
     background: #f72585;
 }
+
+/* Premium Game Action Buttons */
+.btn-action-game {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.4rem 0.65rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: all 0.2s ease;
+    text-transform: none;
+    letter-spacing: normal;
+}
+
+.btn-action-game:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.08);
+    color: white;
+    transform: translateY(-1px);
+}
+
+.btn-action-game:disabled {
+    opacity: 0.25;
+    cursor: not-allowed;
+}
+
+.btn-action-game svg {
+    flex-shrink: 0;
+}
+
+.btn-action-game.btn-clean-shaders:hover:not(:disabled) {
+    border-color: rgba(0, 242, 254, 0.4);
+    background: rgba(0, 242, 254, 0.08);
+    color: #00f2fe;
+    box-shadow: 0 0 8px rgba(0, 242, 254, 0.1);
+}
+
+.btn-action-game.btn-clean-compat:hover:not(:disabled) {
+    border-color: rgba(247, 37, 133, 0.4);
+    background: rgba(247, 37, 133, 0.08);
+    color: #ff758f;
+    box-shadow: 0 0 8px rgba(247, 37, 133, 0.1);
+}
+
+.btn-action-game.btn-uninstall-game {
+    border-color: rgba(239, 68, 68, 0.25);
+    background: rgba(239, 68, 68, 0.06);
+    color: #fca5a5;
+}
+
+.btn-action-game.btn-uninstall-game:hover:not(:disabled) {
+    border-color: rgba(239, 68, 68, 0.6);
+    background: rgba(239, 68, 68, 0.2);
+    color: #ef4444;
+    box-shadow: 0 0 10px rgba(239, 68, 68, 0.15);
+}

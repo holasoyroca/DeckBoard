@@ -186,35 +186,362 @@ def scan_shaders_thread():
     finally:
         IS_SCANNING = False
 
-def find_roms_root():
-    """Discover where the EmuDeck/ROMs folder is located on the system."""
-    sd_mounts = glob.glob("/run/media/deck/*")
-    for sd in sd_mounts:
-        for folder in ["Emulation/roms", "roms"]:
-            path = os.path.join(sd, folder)
-            if os.path.exists(path) and os.path.isdir(path):
-                return path
-                
-    for path in ["/home/deck/Emulation/roms", "/home/deck/roms"]:
-        if os.path.exists(path) and os.path.isdir(path):
-            return path
-            
+# ---------------------------------------------------------------------------
+# Emulation path discovery
+# ---------------------------------------------------------------------------
+# The source of truth is EmuDeck's own settings file (romsPath, biosPath, ...),
+# then ES-DE's settings (ROMDirectory / MediaDirectory), then the standard
+# ~/Emulation folder. MicroSD folders are only a last-resort legacy fallback:
+# the active library lives on the internal SSD.
+EMUDECK_SETTINGS = os.path.expanduser("~/.config/EmuDeck/settings.sh")
+ESDE_SETTINGS = os.path.expanduser("~/ES-DE/settings/es_settings.xml")
+BACKUP_FOLDER_NAME = "_respaldo_no_borrar"
+
+def _read_emudeck_settings():
+    """Parse simple KEY=value assignments from EmuDeck's settings.sh (never executed)."""
+    values = {}
+    try:
+        with open(EMUDECK_SETTINGS, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                m = re.match(r'^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$', line.strip())
+                if m:
+                    raw = m.group(2).split(" #")[0].strip()
+                    val = raw.replace('"', '').replace("'", "")
+                    val = val.replace("$HOME", os.path.expanduser("~")).replace("${HOME}", os.path.expanduser("~"))
+                    values[m.group(1)] = val
+    except Exception:
+        pass
+    return values
+
+def _read_esde_setting(name):
+    try:
+        with open(ESDE_SETTINGS, "r", encoding="utf-8", errors="ignore") as f:
+            m = re.search(r'<string name="%s" value="([^"]*)"' % re.escape(name), f.read())
+            if m and m.group(1):
+                return os.path.expanduser(m.group(1).replace("%HOME%", "~"))
+    except Exception:
+        pass
     return None
+
+def _first_existing_dir(candidates):
+    for path in candidates:
+        if path and os.path.isdir(path):
+            return path
+    return None
+
+def _sd_candidates(*folders):
+    paths = []
+    for sd in glob.glob("/run/media/deck/*"):
+        for folder in folders:
+            paths.append(os.path.join(sd, folder))
+    return paths
+
+def find_emulation_root():
+    """Root EmuDeck folder (contains roms/, bios/, saves/, storage/, tools/)."""
+    cfg = _read_emudeck_settings()
+    return _first_existing_dir([
+        cfg.get("emulationPath"),
+        os.path.expanduser("~/Emulation"),
+    ] + _sd_candidates("Emulation"))
+
+def _emudeck_subdir(key, sub, legacy):
+    cfg = _read_emudeck_settings()
+    root = find_emulation_root()
+    return _first_existing_dir([
+        cfg.get(key),
+        os.path.join(root, sub) if root else None,
+        os.path.expanduser("~/Emulation/" + sub),
+        os.path.expanduser("~/" + sub),
+    ] + _sd_candidates("Emulation/" + sub, legacy))
+
+def find_roms_root():
+    """Discover where the EmuDeck/ROMs folder is located (the one ES-DE actually reads)."""
+    esde = _read_esde_setting("ROMDirectory")
+    if esde and os.path.isdir(esde):
+        return esde
+    return _emudeck_subdir("romsPath", "roms", "roms")
 
 def find_saves_root():
     """Discover where the EmuDeck/saves folder is located on the system."""
-    sd_mounts = glob.glob("/run/media/deck/*")
-    for sd in sd_mounts:
-        for folder in ["Emulation/saves", "saves"]:
-            path = os.path.join(sd, folder)
-            if os.path.exists(path) and os.path.isdir(path):
-                return path
-                
-    for path in ["/home/deck/Emulation/saves", "/home/deck/saves"]:
-        if os.path.exists(path) and os.path.isdir(path):
-            return path
-            
-    return None
+    return _emudeck_subdir("savesPath", "saves", "saves")
+
+def find_storage_root():
+    return _emudeck_subdir("storagePath", "storage", "storage")
+
+def find_media_root():
+    """ES-DE downloaded media (covers, videos...)."""
+    esde = _read_esde_setting("MediaDirectory")
+    if esde and os.path.isdir(esde):
+        return esde
+    cfg = _read_emudeck_settings()
+    return _first_existing_dir([cfg.get("ESDEscrapData"),
+                                os.path.expanduser("~/ES-DE/downloaded_media")])
+
+def find_backup_root(create=False):
+    """Folder where games are moved instead of being deleted (nothing is ever erased)."""
+    root = find_emulation_root()
+    if not root:
+        return None
+    path = os.path.join(root, BACKUP_FOLDER_NAME)
+    if create:
+        os.makedirs(path, exist_ok=True)
+    return path
+
+def is_path_inside(path, root):
+    """Lexical containment check (does NOT resolve symlinks).
+    EmuDeck links many save/BIOS folders to emulator data dirs (e.g. saves/retroarch/saves ->
+    ~/.var/app/...), so a realpath() comparison would wrongly reject them."""
+    if not path or not root:
+        return False
+    p = os.path.normpath(os.path.abspath(path))
+    r = os.path.normpath(os.path.abspath(root))
+    return p == r or p.startswith(r + os.sep)
+
+def walk_following_links(top):
+    """os.walk that follows EmuDeck's symlinked folders, but never loops and never
+    descends into the Emulation root itself (saves/es-de/gamelists links to a parent
+    of the whole library, which would mean zipping hundreds of GB)."""
+    emu_root = find_emulation_root()
+    blocked = os.path.realpath(emu_root) if emu_root else None
+    seen = set()
+    for root, dirs, files in os.walk(top, followlinks=True):
+        real = os.path.realpath(root)
+        if real in seen or (blocked and real == blocked):
+            dirs[:] = []
+            continue
+        seen.add(real)
+        dirs[:] = [d for d in dirs
+                   if "_backup_" not in d
+                   and not (blocked and os.path.realpath(os.path.join(root, d)) == blocked)]
+        yield root, dirs, files
+
+MAX_SAVE_FILE_SIZE = 256 * 1024 * 1024
+
+def is_save_sized(path):
+    """Save data is small; anything bigger is a game/firmware that ended up in a saves
+    folder (e.g. ~/ES-DE/gamelists/switch) and must not be zipped into RAM."""
+    try:
+        return os.path.getsize(path) <= MAX_SAVE_FILE_SIZE
+    except Exception:
+        return False
+
+def copy_tree_following_links(src, dst):
+    """Real copy of a saves folder (follows symlinks so the backup holds actual data)."""
+    for root, dirs, files in walk_following_links(src):
+        rel = os.path.relpath(root, src)
+        target_dir = os.path.join(dst, rel) if rel != "." else dst
+        os.makedirs(target_dir, exist_ok=True)
+        for name in files:
+            s = os.path.join(root, name)
+            if (os.path.islink(s) and not os.path.exists(s)) or not is_save_sized(s):
+                continue
+            try:
+                shutil.copy2(s, os.path.join(target_dir, name))
+            except Exception as e:
+                print(f"Backup copy error {s}: {e}", file=sys.stderr)
+
+def file_or_dir_size(path):
+    if os.path.isdir(path):
+        return get_dir_size(path)
+    try:
+        return os.path.getsize(path)
+    except Exception:
+        return 0
+
+# ---------------------------------------------------------------------------
+# ROM listing helpers (ES-DE aware)
+# ---------------------------------------------------------------------------
+# Files EmuDeck/ES-DE keep inside system folders that are not games.
+ROM_NON_GAME_NAMES = {"media", "metadata.txt", "systeminfo.txt", "gamelist.xml",
+                      "metadata.pegasus.txt", "readme.txt"}
+# ES-DE treats a directory whose name ends with a game extension as a single game
+# (e.g. Switch "Mario Kart 8 Deluxe.xci/").
+DIR_AS_GAME_EXTS = (".xci", ".nsp", ".nsz", ".xcz", ".ps3", ".m3u", ".wux", ".wud", ".iso")
+# A plain subfolder is a game when it holds a disc descriptor.
+DISC_DESCRIPTOR_EXTS = (".cue", ".ccd", ".m3u", ".gdi", ".chd", ".iso", ".cso", ".rvz", ".pbp", ".mds")
+
+def game_companion_files(path):
+    """Files that belong to the same game as `path` (tracks of a .cue, .img/.sub of a .ccd, ...)."""
+    folder, base = os.path.dirname(path), os.path.basename(path)
+    low = base.lower()
+    parts = []
+    if low.endswith((".cue", ".gdi", ".m3u")):
+        if low.endswith(".cue"):
+            refs = _cue_references(path)
+        else:
+            refs = []
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        tok = line.strip().split()
+                        if not tok or line.strip().startswith("#"):
+                            continue
+                        cand = [x.strip('"') for x in tok if "." in x]
+                        if low.endswith(".m3u"):
+                            cand = [line.strip()]
+                        refs.extend(cand)
+            except Exception:
+                pass
+        for r in refs:
+            p = os.path.join(folder, r)
+            if os.path.isfile(p) and os.path.dirname(os.path.abspath(p)) == os.path.abspath(folder):
+                parts.append(os.path.basename(p))
+    elif low.endswith(".ccd"):
+        stem = os.path.splitext(base)[0]
+        for ext in (".img", ".sub", ".IMG", ".SUB"):
+            if os.path.isfile(os.path.join(folder, stem + ext)):
+                parts.append(stem + ext)
+    return sorted(set(parts) - {base})
+
+def list_system_games(system_dir):
+    """Return the games of a system folder the way ES-DE shows them.
+    Tracks referenced by a .cue/.ccd are grouped under that descriptor."""
+    games = []
+    owned = {}
+    try:
+        for f in os.listdir(system_dir):
+            if f.lower().endswith((".cue", ".ccd", ".gdi", ".m3u")):
+                for part in game_companion_files(os.path.join(system_dir, f)):
+                    owned[part] = f
+    except Exception:
+        pass
+    try:
+        with os.scandir(system_dir) as it:
+            for entry in it:
+                name = entry.name
+                low = name.lower()
+                if name.startswith(".") or low in ROM_NON_GAME_NAMES or low.endswith(".part"):
+                    continue
+                if name in owned:
+                    continue
+                try:
+                    if entry.is_file():
+                        st = entry.stat()
+                        parts = game_companion_files(entry.path)
+                        size = st.st_size + sum(os.path.getsize(os.path.join(system_dir, p)) for p in parts)
+                        games.append({"name": name, "size": size, "mtime": int(st.st_mtime),
+                                      "is_dir": False, "parts": parts})
+                    elif entry.is_dir() and not entry.is_symlink():
+                        is_game = low.endswith(DIR_AS_GAME_EXTS)
+                        if not is_game:
+                            is_game = any(f.lower().endswith(DISC_DESCRIPTOR_EXTS) for f in os.listdir(entry.path))
+                        if is_game:
+                            st = entry.stat()
+                            games.append({"name": name, "size": get_dir_size(entry.path),
+                                          "mtime": int(st.st_mtime), "is_dir": True})
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    games.sort(key=lambda x: x["name"].lower())
+    return games
+
+def count_system_games(system_dir):
+    """Cheap game count (no directory sizes) using the same rules as list_system_games."""
+    count = 0
+    try:
+        names = os.listdir(system_dir)
+    except Exception:
+        return 0
+    owned = set()
+    for f in names:
+        if f.lower().endswith((".cue", ".ccd", ".gdi", ".m3u")):
+            owned.update(game_companion_files(os.path.join(system_dir, f)))
+    for name in names:
+        low = name.lower()
+        if name.startswith(".") or low in ROM_NON_GAME_NAMES or low.endswith(".part") or name in owned:
+            continue
+        p = os.path.join(system_dir, name)
+        try:
+            if os.path.isfile(p):
+                count += 1
+            elif os.path.isdir(p) and not os.path.islink(p):
+                if low.endswith(DIR_AS_GAME_EXTS) or any(
+                        f.lower().endswith(DISC_DESCRIPTOR_EXTS) for f in os.listdir(p)):
+                    count += 1
+        except Exception:
+            continue
+    return count
+
+def move_to_backup(src_path, category):
+    """Move a file/folder into the backup folder instead of deleting it. Returns new path."""
+    # Safety net: never move a library root, a console folder or anything containing them.
+    src_real = os.path.realpath(src_path)
+    roms_root = find_roms_root()
+    protected = [find_emulation_root(), roms_root, find_bios_root(), find_saves_root(),
+                 find_storage_root(), find_media_root(), os.path.expanduser("~")]
+    for p in protected:
+        if p:
+            pr = os.path.realpath(p)
+            if src_real == pr or pr.startswith(src_real + os.sep):
+                raise Exception("Operación bloqueada: no se puede mover una carpeta raíz de la biblioteca")
+    if roms_root and os.path.dirname(src_real) == os.path.realpath(roms_root):
+        raise Exception("Operación bloqueada: no se puede mover la carpeta completa de una consola")
+    if ".." in category.split(os.sep):
+        raise Exception("Categoría de respaldo no válida")
+    backup_root = find_backup_root(create=True)
+    if not backup_root:
+        raise Exception("No se encontró la carpeta de Emulación para crear el respaldo")
+    dest_dir = os.path.join(backup_root, category)
+    os.makedirs(dest_dir, exist_ok=True)
+    base = os.path.basename(src_path.rstrip("/"))
+    dest = os.path.join(dest_dir, base)
+    if os.path.exists(dest):
+        import time
+        dest = os.path.join(dest_dir, f"{time.strftime('%Y%m%d_%H%M%S')}_{base}")
+    shutil.move(src_path, dest)
+    try:
+        with open(os.path.join(backup_root, "REGISTRO_MOVIMIENTOS.txt"), "a", encoding="utf-8") as log:
+            import time
+            log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [DeckBoard] '{src_path}' -> '{dest}'\n")
+    except Exception:
+        pass
+    return dest
+
+def rename_media(system, old_stem, new_stem):
+    """Keep ES-DE artwork in sync when a ROM is renamed."""
+    media_root = find_media_root()
+    if not media_root:
+        return
+    for f in glob.glob(os.path.join(glob.escape(os.path.join(media_root, system)), "*", glob.escape(old_stem) + ".*")):
+        ext = os.path.splitext(f)[1]
+        target = os.path.join(os.path.dirname(f), new_stem + ext)
+        if not os.path.exists(target):
+            try:
+                os.rename(f, target)
+            except Exception:
+                pass
+
+def get_sd_copy_status():
+    """Progress of the background SD -> SSD game copy (copia-sd-emulacion service), if any."""
+    root = find_emulation_root()
+    if not root:
+        return None
+    log = os.path.join(root, "tools", "copia_sd", "progreso.log")
+    lst = os.path.join(root, "tools", "copia_sd", "lista.tsv")
+    if not os.path.exists(lst):
+        return None
+    total = done = 0
+    try:
+        with open(lst, encoding="utf-8") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) == 2:
+                    total += 1
+                    if os.path.exists(parts[1]):
+                        done += 1
+    except Exception:
+        pass
+    last = ""
+    try:
+        with open(log, encoding="utf-8") as f:
+            lines = f.read().strip().splitlines()
+            last = lines[-1] if lines else ""
+    except Exception:
+        pass
+    active = subprocess.run(["systemctl", "--user", "is-active", "copia-sd-emulacion"],
+                            capture_output=True, text=True).stdout.strip() == "active"
+    return {"total": total, "done": done, "last": last, "active": active}
 
 def get_hwmon_paths():
     """Dynamically scan hwmon interfaces to find temperature and fan speed sources."""
@@ -441,6 +768,7 @@ BIOS_REQUIREMENTS = {
         "folder": "ps2",
         "files": [
             {"filename": "scph39001.bin", "desc": "BIOS recomendada (USA)"},
+            {"filename": "scph70004.bin", "desc": "BIOS Europa v2.0 (SCPH-70004)"},
             {"filename": "scph70012.bin", "desc": "BIOS recomendada (Europa)"},
             {"filename": "scph50009.bin", "desc": "BIOS recomendada (Asia)"}
         ]
@@ -470,7 +798,15 @@ BIOS_REQUIREMENTS = {
         ]
     },
     "switch": {
-        "name": "Nintendo Switch (Yuzu/Ryujinx)",
+        "name": "Nintendo Switch (Ryujinx)",
+        "folder": "ryujinx/keys",
+        "files": [
+            {"filename": "prod.keys", "desc": "Claves de encriptación de juegos (Obligatorio)"},
+            {"filename": "title.keys", "desc": "Claves de títulos (Opcional)"}
+        ]
+    },
+    "switch_eden": {
+        "name": "Nintendo Switch (Yuzu)",
         "folder": "yuzu/keys",
         "files": [
             {"filename": "prod.keys", "desc": "Claves de encriptación de juegos (Obligatorio)"},
@@ -480,17 +816,206 @@ BIOS_REQUIREMENTS = {
 }
 
 def find_bios_root():
-    sd_mounts = glob.glob("/run/media/deck/*")
-    for mount in sd_mounts:
-        path = os.path.join(mount, "Emulation/bios")
-        if os.path.exists(path) and os.path.isdir(path):
-            return path
-            
-    internal_path = "/home/deck/Emulation/bios"
-    if os.path.exists(internal_path) and os.path.isdir(internal_path):
-        return internal_path
-        
-    return None
+    return _emudeck_subdir("biosPath", "bios", "bios")
+
+# ---------------------------------------------------------------------------
+# ROM compatibility audit
+# ---------------------------------------------------------------------------
+CD_SYSTEMS = ["psx", "segacd", "saturn", "neogeocd", "3do", "pcenginecd", "ps2"]
+DISC_SYSTEMS = ["psx", "ps2", "psp", "gc", "wii", "wiiu", "switch", "n3ds", "ps3", "saturn", "segacd", "dreamcast"]
+TRACK_RE = re.compile(r"\(Track 0*([0-9]+)\)", re.IGNORECASE)
+
+def _cue_references(cue_path):
+    refs = []
+    try:
+        with open(cue_path, "r", encoding="utf-8", errors="ignore") as f:
+            for m in re.finditer(r'FILE\s+"([^"]+)"', f.read(), re.IGNORECASE):
+                refs.append(m.group(1))
+    except Exception:
+        pass
+    return refs
+
+def _bin_needs_cue(bin_path, referenced_lower):
+    """A .bin only needs a generated .cue when no existing .cue uses it and it is not
+    an extra audio track of a multi-track disc (Track 2, 3...). Creating cues for
+    audio tracks produces broken duplicate games in ES-DE."""
+    name = os.path.basename(bin_path)
+    if name.lower() in referenced_lower:
+        return False
+    m = TRACK_RE.search(name)
+    if m and int(m.group(1)) > 1:
+        return False
+    return not os.path.exists(bin_path[:-4] + ".cue")
+
+def _is_3ds_encrypted(path):
+    """True when the .3ds is really encrypted (Citra/Azahar can't run it without keys).
+    Many 'Decrypted' dumps keep the crypto flag set; Citra accepts those as long as the
+    ExeFS is plaintext, so that is what we check."""
+    import struct
+    try:
+        with open(path, "rb") as f:
+            f.seek(0x100)
+            if f.read(4) != b"NCSD":
+                return False
+            f.seek(0x120)
+            off = struct.unpack("<I", f.read(4))[0] * 0x200
+            f.seek(off + 0x18F)
+            if f.read(1)[0] & 0x04:
+                return False
+            f.seek(off + 0x1A0)
+            exefs = struct.unpack("<I", f.read(4))[0] * 0x200
+            if exefs == 0:
+                return False
+            f.seek(off + exefs)
+            return f.read(5) != b".code"
+    except Exception:
+        return False
+
+def audit_roms(roms_root):
+    issues = []
+    def add(system, filename, text, fixable=False, kind=""):
+        issues.append({"system": system, "filename": filename, "issue": text,
+                       "fixable": fixable, "kind": kind})
+
+    # 1. CD-based systems: missing/broken .cue sheets (top level and one subfolder level)
+    for sys_name in CD_SYSTEMS:
+        sys_path = os.path.join(roms_root, sys_name)
+        if not os.path.isdir(sys_path):
+            continue
+        folders = [sys_path] + [os.path.join(sys_path, d) for d in os.listdir(sys_path)
+                                if os.path.isdir(os.path.join(sys_path, d)) and not os.path.islink(os.path.join(sys_path, d))]
+        for folder in folders:
+            rel_prefix = "" if folder == sys_path else os.path.basename(folder) + "/"
+            cues = glob.glob(os.path.join(glob.escape(folder), "*.[cC][uU][eE]"))
+            referenced = set()
+            for cue in cues:
+                refs = _cue_references(cue)
+                referenced.update(r.lower() for r in refs)
+                missing = [r for r in refs if not os.path.exists(os.path.join(folder, r))]
+                if missing:
+                    add(sys_name, rel_prefix + os.path.basename(cue),
+                        "El .cue apunta a archivos que no existen (" + ", ".join(missing) +
+                        "). Juego incompleto: consigue el archivo que falta o muévelo al respaldo.",
+                        kind="cue_broken")
+            for b in glob.glob(os.path.join(glob.escape(folder), "*.[bB][iI][nN]")):
+                if _bin_needs_cue(b, referenced):
+                    add(sys_name, rel_prefix + os.path.basename(b),
+                        "Falta archivo .cue (Requerido para formato .bin)", fixable=True, kind="missing_cue")
+            for e in glob.glob(os.path.join(glob.escape(folder), "*.[eE][cC][mM]")):
+                add(sys_name, rel_prefix + os.path.basename(e),
+                    "Archivo .ecm (comprimido). Los emuladores no lo leen: hay que descomprimirlo a .bin/.cue.",
+                    kind="ecm")
+
+    # 2. Same game in several formats (shows up repeated in ES-DE)
+    for sys_name in ["psx", "ps2", "psp", "gc", "wii"]:
+        sys_path = os.path.join(roms_root, sys_name)
+        if not os.path.isdir(sys_path):
+            continue
+        stems = {}
+        for f in os.listdir(sys_path):
+            low = f.lower()
+            if low.endswith((".cue", ".chd", ".iso", ".cso", ".rvz", ".wbfs", ".pbp")):
+                stems.setdefault(os.path.splitext(f)[0].strip().lower(), []).append(f)
+        for files in stems.values():
+            if len(files) > 1:
+                add(sys_name, " + ".join(sorted(files)),
+                    "El mismo juego está en varios formatos y saldrá repetido en ES-DE. Deja uno (mejor .chd/.rvz) y mueve el resto al respaldo.",
+                    kind="duplicate")
+
+    # 3. Naming problems and archives in disc-based systems
+    for sys_name in DISC_SYSTEMS:
+        sys_path = os.path.join(roms_root, sys_name)
+        if not os.path.isdir(sys_path):
+            continue
+        for filename in os.listdir(sys_path):
+            filepath = os.path.join(sys_path, filename)
+            if not os.path.isfile(filepath):
+                continue
+            lower_name = filename.lower()
+            if lower_name.endswith((".zip", ".7z", ".rar")) and sys_name not in ("n3ds",):
+                add(sys_name, filename, "Archivo comprimido. ES-DE no lo abre en esta consola, debes extraerlo.", kind="archive")
+            if re.search(r"\.(iso|chd|wbfs|rvz|cso|3ds|nsp|xci)\.\1$", lower_name):
+                add(sys_name, filename, "Doble extensión detectada (ej. .iso.iso). Se puede quitar una.", fixable=True, kind="double_ext")
+            elif re.search(r"\s+\.[a-z0-9]{2,4}$", lower_name):
+                add(sys_name, filename, "Espacio en blanco antes de la extensión. Se puede quitar el espacio.", fixable=True, kind="space_ext")
+            if lower_name.endswith(".part"):
+                import time
+                if time.time() - os.path.getmtime(filepath) > 600:  # not being written right now
+                    add(sys_name, filename, "Copia/subida incompleta (.part) abandonada.", kind="partial")
+
+    # 4. Nintendo Switch: ES-DE shows "Game.xci/" folders as one game
+    sw = os.path.join(roms_root, "switch")
+    if os.path.isdir(sw):
+        for name in os.listdir(sw):
+            p = os.path.join(sw, name)
+            if os.path.isdir(p) and not os.path.islink(p) and name.lower().endswith(DIR_AS_GAME_EXTS):
+                roms = [f for f in os.listdir(p) if f.lower().endswith((".xci", ".nsp", ".nsz", ".xcz"))]
+                if not roms:
+                    add("switch", name, "La carpeta no contiene el juego (solo certificados .bin). Saldrá en ES-DE pero no arrancará.", kind="switch_empty")
+                elif all(os.path.getsize(os.path.join(p, f)) < 100 * 1024 * 1024 for f in roms):
+                    add("switch", name, "El archivo del juego ocupa menos de 100 MB: volcado truncado/incompleto.", kind="switch_truncated")
+
+    # 5. Nintendo 3DS encrypted dumps
+    n3 = os.path.join(roms_root, "n3ds")
+    if os.path.isdir(n3):
+        for name in os.listdir(n3):
+            if name.lower().endswith(".3ds") and _is_3ds_encrypted(os.path.join(n3, name)):
+                add("n3ds", name, "ROM cifrada: Citra/Azahar no puede abrirla. Necesitas una versión descifrada.", kind="3ds_encrypted")
+    return issues
+
+def _read_ini_values(path, keys):
+    out = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            section = ""
+            for line in f:
+                line = line.strip()
+                if line.startswith("["):
+                    section = line.strip("[]")
+                    continue
+                if "=" in line:
+                    k, v = [x.strip() for x in line.split("=", 1)]
+                    if (section, k) in keys:
+                        out[(section, k)] = v
+    except Exception:
+        pass
+    return out
+
+def get_configured_bios():
+    """BIOS files the emulators are actually configured to use, keyed by BIOS_REQUIREMENTS id.
+    Returns {sys_key: [{"rel": path relative to bios root, "emulator": name}]}."""
+    bios_root = find_bios_root()
+    result = {}
+    if not bios_root:
+        return result
+    # DuckStation (PS1)
+    for ini in [os.path.expanduser("~/.local/share/duckstation/settings.ini"),
+                os.path.expanduser("~/.var/app/org.duckstation.DuckStation/config/duckstation/settings.ini")]:
+        v = _read_ini_values(ini, {("BIOS", "SearchDirectory"), ("BIOS", "PathPAL"),
+                                   ("BIOS", "PathNTSCU"), ("BIOS", "PathNTSCJ")})
+        folder = v.get(("BIOS", "SearchDirectory"))
+        if not folder:
+            continue
+        if not os.path.isabs(folder):
+            folder = os.path.normpath(os.path.join(os.path.dirname(ini), folder))
+        for key in ("PathPAL", "PathNTSCU", "PathNTSCJ"):
+            name = v.get(("BIOS", key))
+            if name and is_path_inside(os.path.join(folder, name), bios_root):
+                rel = os.path.relpath(os.path.join(folder, name), bios_root)
+                entries = result.setdefault("playstation", [])
+                if rel not in [e["rel"] for e in entries]:
+                    entries.append({"rel": rel, "emulator": "DuckStation"})
+        break
+    # PCSX2 (PS2) - AppImage first, then Flatpak
+    for ini in [os.path.expanduser("~/.config/PCSX2/inis/PCSX2.ini"),
+                os.path.expanduser("~/.var/app/net.pcsx2.PCSX2/config/PCSX2/inis/PCSX2.ini")]:
+        v = _read_ini_values(ini, {("Folders", "Bios"), ("Filenames", "BIOS")})
+        folder, name = v.get(("Folders", "Bios")), v.get(("Filenames", "BIOS"))
+        if folder and name and is_path_inside(os.path.join(folder, name), bios_root):
+            result.setdefault("playstation2", []).append(
+                {"rel": os.path.relpath(os.path.join(folder, name), bios_root), "emulator": "PCSX2"})
+            break
+    return result
 
 class CompanionRequestHandler(BaseHTTPRequestHandler):
     
@@ -531,12 +1056,9 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             try:
                 with os.scandir(roms_root) as it:
                     for entry in it:
-                        if entry.is_dir() and not entry.name.startswith("."):
-                            try:
-                                count = len([f for f in os.listdir(entry.path) if os.path.isfile(os.path.join(entry.path, f))])
-                            except Exception:
-                                count = 0
-                            
+                        if entry.is_dir() and not entry.name.startswith((".", "_")):
+                            count = count_system_games(entry.path)
+
                             systems.append({
                                 "id": entry.name,
                                 "name": CONSOLE_NAMES.get(entry.name.lower(), entry.name.capitalize()),
@@ -554,30 +1076,43 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 return
                 
             roms_root = find_roms_root()
+            if not roms_root:
+                self.send_json({"error": "No ROM directory found"}, status=404)
+                return
+            system = os.path.basename(system.strip("/"))
             system_dir = os.path.join(roms_root, system)
-            
-            real_system_dir = os.path.realpath(system_dir)
-            real_roms_root = os.path.realpath(roms_root)
-            if not real_system_dir.startswith(real_roms_root) or not os.path.exists(real_system_dir):
+
+            if system in ("", ".", "..") or not is_path_inside(system_dir, roms_root) or not os.path.isdir(system_dir):
                 self.send_json({"error": "Access Denied / Invalid System"}, status=403)
                 return
-                
-            files = []
+
             try:
-                with os.scandir(real_system_dir) as it:
-                    for entry in it:
-                        if entry.is_file() and not entry.name.startswith("."):
-                            stat = entry.stat()
-                            files.append({
-                                "name": entry.name,
-                                "size": stat.st_size,
-                                "mtime": int(stat.st_mtime)
-                            })
-                files.sort(key=lambda x: x["name"].lower())
-                self.send_json({"files": files})
+                self.send_json({"files": list_system_games(system_dir)})
             except Exception as e:
                 self.send_json({"error": str(e)}, status=500)
                 
+        elif path == "/api/roms/audit":
+            roms_root = find_roms_root()
+            if not roms_root:
+                self.send_json({"error": "No ROMs directory found", "issues": []}, status=404)
+                return
+            
+            issues = audit_roms(roms_root)
+            self.send_json({"issues": issues})
+
+        elif path == "/api/system/paths":
+            self.send_json({
+                "emulation": find_emulation_root() or "No detectado",
+                "roms": find_roms_root() or "No detectado",
+                "bios": find_bios_root() or "No detectado",
+                "saves": find_saves_root() or "No detectado",
+                "storage": find_storage_root() or "No detectado",
+                "media": find_media_root() or "No detectado",
+                "backup": find_backup_root() or "No detectado",
+                "steam": os.path.expanduser("~/.local/share/Steam/steamapps"),
+                "sd_copy": get_sd_copy_status()
+            })
+
         elif path == "/api/saves/systems":
             saves_root = find_saves_root()
             if not saves_root:
@@ -589,7 +1124,9 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 with os.scandir(saves_root) as it:
                     for entry in it:
                         if entry.is_dir() and not entry.name.startswith(".") and not "_backup_" in entry.name:
-                            size = get_dir_size(entry.path)
+                            size = sum(os.path.getsize(os.path.join(r, f))
+                                       for r, _, fs in walk_following_links(entry.path) for f in fs
+                                       if os.path.exists(os.path.join(r, f)) and is_save_sized(os.path.join(r, f)))
                             systems.append({
                                 "id": entry.name,
                                 "name": CONSOLE_NAMES.get(entry.name.lower(), entry.name.capitalize()),
@@ -599,6 +1136,64 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 self.send_json({"saves_root": saves_root, "systems": systems})
             except Exception as e:
                 self.send_json({"error": str(e), "systems": []}, status=500)
+                
+        elif path == "/api/memcards/systems":
+            saves_root = find_saves_root() or os.path.expanduser("~/Emulation/saves")
+            MEMCARDS_DIRS = [
+                {"id": "psx_duck", "name": "PS1 (DuckStation)", "path": os.path.join(saves_root, "duckstation/saves")},
+                {"id": "psx_retro", "name": "PS1 (RetroArch)", "path": os.path.join(saves_root, "retroarch/saves")},
+                {"id": "ps2_pcsx2", "name": "PS2 (PCSX2)", "path": os.path.join(saves_root, "pcsx2/saves")},
+                {"id": "gc_dolphin", "name": "GameCube (Dolphin)", "path": os.path.join(saves_root, "dolphin/GC")},
+                {"id": "psp_ppsspp", "name": "PSP (PPSSPP)", "path": os.path.join(saves_root, "ppsspp/saves")}
+            ]
+            self.send_json({"systems": MEMCARDS_DIRS})
+
+        elif path == "/api/memcards/files":
+            system = query.get("system", [None])[0]
+            if not system:
+                self.send_json({"error": "Missing system parameter"}, status=400)
+                return
+                
+            MEMCARDS_DIRS = {
+                "psx_duck": "duckstation/saves",
+                "psx_retro": "retroarch/saves",
+                "ps2_pcsx2": "pcsx2/saves",
+                "gc_dolphin": "dolphin/GC",
+                "psp_ppsspp": "ppsspp/saves"
+            }
+            if system not in MEMCARDS_DIRS:
+                self.send_json({"error": "Invalid system"}, status=400)
+                return
+                
+            saves_root = find_saves_root()
+            if not saves_root:
+                self.send_json({"error": "No saves directory found"}, status=404)
+                return
+                
+            sys_path = os.path.join(saves_root, MEMCARDS_DIRS[system])
+            os.makedirs(sys_path, exist_ok=True)
+            
+            real_system_dir = sys_path  # may be an EmuDeck symlink; containment is checked lexically
+            if not is_path_inside(sys_path, saves_root):
+                self.send_json({"error": "Access Denied"}, status=403)
+                return
+                
+            files = []
+            try:
+                with os.scandir(real_system_dir) as it:
+                    for entry in it:
+                        if not entry.name.startswith("."):
+                            stat = entry.stat()
+                            files.append({
+                                "name": entry.name,
+                                "is_dir": entry.is_dir(),
+                                "size": stat.st_size if not entry.is_dir() else 0,
+                                "mtime": int(stat.st_mtime)
+                            })
+                files.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
+                self.send_json({"files": files})
+            except Exception as e:
+                self.send_json({"error": str(e)}, status=500)
                 
         elif path == "/api/saves/download":
             emulator = query.get("emulator", [None])[0]
@@ -611,11 +1206,10 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": "No saves directory found"}, status=404)
                 return
                 
-            emulator_path = os.path.join(saves_root, emulator)
-            real_emulator_path = os.path.realpath(emulator_path)
-            real_saves_root = os.path.realpath(saves_root)
+            emulator_path = os.path.join(saves_root, os.path.basename(emulator))
+            real_emulator_path = emulator_path
             
-            if not real_emulator_path.startswith(real_saves_root) or not os.path.exists(real_emulator_path):
+            if not is_path_inside(emulator_path, saves_root) or not os.path.isdir(emulator_path):
                 self.send_json({"error": "Access Denied / Invalid Emulator Folder"}, status=403)
                 return
                 
@@ -625,14 +1219,12 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 
                 memory_file = io.BytesIO()
                 with zipfile.ZipFile(memory_file, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-                    for root, dirs, files in os.walk(real_emulator_path):
-                        if "_backup_" in root:
-                            continue
+                    for root, dirs, files in walk_following_links(real_emulator_path):
                         for file in files:
                             file_path = os.path.join(root, file)
                             arcname = os.path.relpath(file_path, real_emulator_path)
                             try:
-                                if os.path.islink(file_path) and not os.path.exists(file_path):
+                                if (os.path.islink(file_path) and not os.path.exists(file_path)) or not is_save_sized(file_path):
                                     continue
                                 zip_file.write(file_path, arcname)
                             except Exception as e:
@@ -670,14 +1262,12 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                                 # Create in-memory zip for this emulator
                                 emu_buffer = io.BytesIO()
                                 with zipfile.ZipFile(emu_buffer, 'w', zipfile.ZIP_DEFLATED) as emu_zip:
-                                    for root, dirs, files in os.walk(entry.path):
-                                        if "_backup_" in root:
-                                            continue
+                                    for root, dirs, files in walk_following_links(entry.path):
                                         for file in files:
                                             file_path = os.path.join(root, file)
                                             arcname = os.path.relpath(file_path, entry.path)
                                             try:
-                                                if os.path.islink(file_path) and not os.path.exists(file_path):
+                                                if (os.path.islink(file_path) and not os.path.exists(file_path)) or not is_save_sized(file_path):
                                                     continue
                                                 emu_zip.write(file_path, arcname)
                                             except Exception as e:
@@ -728,13 +1318,25 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 return
                 
             status_data = {}
+            configured = get_configured_bios()
             for sys_key, sys_info in BIOS_REQUIREMENTS.items():
                 sys_files = []
+                # Requirement list = BIOS the emulator is configured to use (exact name, so the
+                # case-fixer never renames a file the emulator config points to) + the generic list.
+                req_list = []
+                in_use_lower = {}
+                for c in configured.get(sys_key, []):
+                    in_use_lower[c["rel"].lower()] = c
+                    req_list.append({"rel": c["rel"], "desc": f"EN USO por {c['emulator']} (configurada en el emulador)"})
+                in_use_names = {os.path.basename(k) for k in in_use_lower}
                 for req_file in sys_info["files"]:
-                    filename = req_file["filename"]
-                    subfolder = sys_info["folder"]
-                    
-                    expected_rel = os.path.join(subfolder, filename) if subfolder else filename
+                    rel = os.path.join(sys_info["folder"], req_file["filename"]) if sys_info["folder"] else req_file["filename"]
+                    if rel.lower() not in in_use_lower and req_file["filename"].lower() not in in_use_names:
+                        req_list.append({"rel": rel, "desc": req_file["desc"]})
+                for req_file in req_list:
+                    expected_rel = req_file["rel"]
+                    filename = os.path.basename(expected_rel)
+                    subfolder = os.path.dirname(expected_rel)
                     expected_rel_lower = expected_rel.lower()
                     
                     status = "missing"
@@ -934,6 +1536,48 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self.send_json({"error": str(e)}, status=500)
                 
+        elif path == "/api/memcards/delete":
+            if content_length == 0:
+                self.send_json({"error": "Missing post data"}, status=400)
+                return
+                
+            try:
+                body = self.rfile.read(content_length).decode('utf-8')
+                data = json.loads(body)
+                system = data.get("system")
+                filename = data.get("filename")
+                
+                if not system or not filename:
+                    self.send_json({"error": "Missing parameters"}, status=400)
+                    return
+                    
+                MEMCARDS_DIRS = {
+                    "psx_duck": "duckstation/saves",
+                    "psx_retro": "retroarch/saves",
+                    "ps2_pcsx2": "pcsx2/saves",
+                    "gc_dolphin": "dolphin/GC",
+                    "psp_ppsspp": "ppsspp/saves"
+                }
+                if system not in MEMCARDS_DIRS:
+                    self.send_json({"error": "Invalid system"}, status=400)
+                    return
+                    
+                saves_root = find_saves_root()
+                target_file = os.path.join(saves_root, MEMCARDS_DIRS[system], os.path.basename(filename))
+                real_file = target_file
+                
+                if not is_path_inside(target_file, saves_root) or not os.path.lexists(target_file):
+                    self.send_json({"error": "File access denied or not found"}, status=403)
+                    return
+                    
+                if os.path.isdir(real_file):
+                    shutil.rmtree(real_file)
+                else:
+                    os.remove(real_file)
+                self.send_json({"status": "success"})
+            except Exception as e:
+                self.send_json({"error": str(e)}, status=500)
+
         elif path == "/api/roms/upload":
             system = query.get("system", [None])[0]
             filename = query.get("filename", [None])[0]
@@ -947,22 +1591,24 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": "ROM root not found"}, status=404)
                 return
                 
+            system = os.path.basename(system.strip("/"))
             dest_dir = os.path.join(roms_root, system)
-            real_dest_dir = os.path.realpath(dest_dir)
-            real_roms_root = os.path.realpath(roms_root)
-            
-            if not real_dest_dir.startswith(real_roms_root):
+            if system in ("", ".", "..") or system.startswith("_") or not is_path_inside(dest_dir, roms_root):
                 self.send_json({"error": "Access Denied / Invalid System Directory"}, status=403)
                 return
-                
-            os.makedirs(real_dest_dir, exist_ok=True)
-            
+
+            os.makedirs(dest_dir, exist_ok=True)
+
             filename = os.path.basename(filename)
-            dest_file = os.path.join(real_dest_dir, filename)
-            
+            dest_file = os.path.join(dest_dir, filename)
+            if os.path.exists(dest_file):
+                self.send_json({"error": f"Ya existe un juego llamado '{filename}' en {system}. No se sobrescribe."}, status=409)
+                return
+            part_file = dest_file + ".part"
+
             try:
                 remaining = content_length
-                with open(dest_file, "wb") as f:
+                with open(part_file, "wb") as f:
                     while remaining > 0:
                         chunk_size = min(remaining, 65536)
                         chunk = self.rfile.read(chunk_size)
@@ -970,9 +1616,18 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                             break
                         f.write(chunk)
                         remaining -= len(chunk)
-                
+                if remaining > 0:
+                    os.remove(part_file)
+                    self.send_json({"error": "Subida interrumpida, el archivo incompleto se ha descartado"}, status=400)
+                    return
+                os.rename(part_file, dest_file)
                 self.send_json({"status": "success", "file": filename})
             except Exception as e:
+                try:
+                    if os.path.exists(part_file):
+                        os.remove(part_file)
+                except Exception:
+                    pass
                 self.send_json({"error": str(e)}, status=500)
                 
         elif path == "/api/roms/delete":
@@ -991,16 +1646,94 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                     return
                     
                 roms_root = find_roms_root()
-                target_file = os.path.join(roms_root, system, os.path.basename(filename))
-                real_file = os.path.realpath(target_file)
-                real_roms_root = os.path.realpath(roms_root)
-                
-                if not real_file.startswith(real_roms_root) or not os.path.exists(real_file):
+                system = os.path.basename(system.strip("/"))
+                target = os.path.join(roms_root, system, os.path.basename(filename))
+                if system in ("", ".", "..") or os.path.basename(filename) in ("", ".", ".."):
+                    self.send_json({"error": "Invalid parameters"}, status=400)
+                    return
+
+                if (not is_path_inside(target, os.path.join(roms_root, system))
+                        or os.path.islink(target) or not os.path.exists(target)):
                     self.send_json({"error": "File access denied or not found"}, status=403)
                     return
-                    
-                os.remove(real_file)
-                self.send_json({"status": "success"})
+
+                # Games are never erased: they go to the backup folder (undo = move back).
+                # A .cue/.ccd takes its tracks with it so no orphan .bin is left behind.
+                category = os.path.join("eliminados_desde_deckboard", system)
+                companions = game_companion_files(target) if os.path.isfile(target) else []
+                moved_to = move_to_backup(target, category)
+                for part in companions:
+                    part_path = os.path.join(roms_root, system, part)
+                    if os.path.isfile(part_path):
+                        move_to_backup(part_path, category)
+                self.send_json({"status": "success", "moved_to": moved_to})
+            except Exception as e:
+                self.send_json({"error": str(e)}, status=500)
+                
+        elif path == "/api/roms/fix_compatibility":
+            if content_length == 0:
+                self.send_json({"error": "Missing post data"}, status=400)
+                return
+                
+            try:
+                body = self.rfile.read(content_length).decode('utf-8')
+                data = json.loads(body)
+                items = data.get("items", [])
+                
+                roms_root = find_roms_root()
+                if not roms_root:
+                    self.send_json({"error": "No ROMs directory found"}, status=404)
+                    return
+                
+                fixed = 0
+                for item in items:
+                    system = os.path.basename(item.get("system") or "")
+                    filename = item.get("filename") or ""
+                    if not system or not filename or not item.get("fixable"):
+                        continue
+
+                    # filename may be "Subfolder/game.bin" (one level deep), never more
+                    parts = [x for x in filename.split("/") if x not in ("", ".", "..")]
+                    if not parts or len(parts) > 2:
+                        continue
+                    file_path = os.path.join(roms_root, system, *parts)
+                    if not (is_path_inside(file_path, os.path.join(roms_root, system)) and os.path.isfile(file_path)):
+                        continue
+                    folder = os.path.dirname(file_path)
+                    base = os.path.basename(file_path)
+                    lower_name = base.lower()
+
+                    # 1. Missing .cue for a single-track .bin (re-checked: never for audio tracks)
+                    if lower_name.endswith(".bin"):
+                        referenced = set()
+                        for cue in glob.glob(os.path.join(glob.escape(folder), "*.[cC][uU][eE]")):
+                            referenced.update(r.lower() for r in _cue_references(cue))
+                        if _bin_needs_cue(file_path, referenced):
+                            with open(file_path[:-4] + ".cue", "w", encoding="utf-8") as f:
+                                f.write(f'FILE "{base}" BINARY\n')
+                                f.write('  TRACK 01 MODE2/2352\n')
+                                f.write('    INDEX 01 00:00:00\n')
+                            fixed += 1
+                        continue
+
+                    # 2. Double extension (.iso.iso) / 3. space before extension
+                    new_name = None
+                    m = re.search(r"(\.[A-Za-z0-9]{2,4})\1$", base, re.IGNORECASE)
+                    if m:
+                        new_name = base[:-len(m.group(1))]
+                    else:
+                        stem, ext = os.path.splitext(base)
+                        if stem != stem.rstrip():
+                            new_name = stem.rstrip() + ext
+                    if new_name:
+                        new_path = os.path.join(folder, new_name)
+                        if not os.path.exists(new_path):
+                            os.rename(file_path, new_path)
+                            if len(parts) == 1:
+                                rename_media(system, os.path.splitext(base)[0], os.path.splitext(new_name)[0])
+                            fixed += 1
+
+                self.send_json({"status": "success", "fixed": fixed})
             except Exception as e:
                 self.send_json({"error": str(e)}, status=500)
                 
@@ -1015,11 +1748,10 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": "Saves root not found"}, status=404)
                 return
                 
-            emulator_path = os.path.join(saves_root, emulator)
-            real_emulator_path = os.path.realpath(emulator_path)
-            real_saves_root = os.path.realpath(saves_root)
+            emulator_path = os.path.join(saves_root, os.path.basename(emulator))
+            real_emulator_path = emulator_path
             
-            if not real_emulator_path.startswith(real_saves_root) or not os.path.exists(real_emulator_path):
+            if not is_path_inside(emulator_path, saves_root) or not os.path.isdir(emulator_path):
                 self.send_json({"error": "Access Denied / Invalid Emulator Folder"}, status=403)
                 return
                 
@@ -1042,16 +1774,11 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 timestamp = time.strftime("%Y%m%d_%H%M%S")
                 backup_path = f"{real_emulator_path}_backup_{timestamp}"
                 
-                shutil.copytree(real_emulator_path, backup_path, symlinks=True)
-                
-                with os.scandir(real_emulator_path) as it:
-                    for entry in it:
-                        if "_backup_" in entry.name:
-                            continue
-                        if entry.is_file() or entry.is_symlink():
-                            os.remove(entry.path)
-                        elif entry.is_dir():
-                            shutil.rmtree(entry.path)
+                # Real copy of the data (following EmuDeck symlinks). Nothing is deleted:
+                # the ZIP is extracted on top (overwriting), so EmuDeck's symlinks stay intact
+                # and linked folders (e.g. ryujinx/system with prod.keys, es-de/gamelists
+                # pointing at the whole library) can never be wiped.
+                copy_tree_following_links(real_emulator_path, backup_path)
                             
                 with zipfile.ZipFile(zip_buffer) as zf:
                     zf.extractall(real_emulator_path)
@@ -1096,8 +1823,8 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                             ignored.append(name)
                     return ignored
                     
-                # Enable symlinks=True to copy broken symlinks as links without error
-                shutil.copytree(saves_root, global_backup_path, ignore=ignore_backups, symlinks=True)
+                # Real copy of every emulator's data (follows EmuDeck symlinks, skips the library itself)
+                copy_tree_following_links(saves_root, global_backup_path)
                 
                 # Extract global zip which contains inner <emulator>.zip files
                 with zipfile.ZipFile(zip_buffer) as gz:
@@ -1110,18 +1837,7 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                             emulator_path = os.path.join(saves_root, emulator)
                             os.makedirs(emulator_path, exist_ok=True)
                             
-                            # Delete active files/directories (ignore backups)
-                            try:
-                                with os.scandir(emulator_path) as it:
-                                    for entry in it:
-                                        if "_backup_" in entry.name:
-                                            continue
-                                        if entry.is_file() or entry.is_symlink():
-                                            os.remove(entry.path)
-                                        elif entry.is_dir():
-                                            shutil.rmtree(entry.path)
-                            except Exception:
-                                pass
+                            # No deletion: extract on top of the current saves (see /api/saves/restore)
                                 
                             # Extract inner zip
                             inner_zip_data = gz.read(file_info.filename)
@@ -1202,6 +1918,54 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             if FLATPAK_UPDATE_STATUS != "updating":
                 threading.Thread(target=flatpak_update_thread).start()
             self.send_json({"status": "success", "flatpak_status": FLATPAK_UPDATE_STATUS})
+        elif path == "/api/memcards/upload":
+            query = parse_qs(query_str)
+            system = query.get("system", [None])[0]
+            filename = query.get("filename", [None])[0]
+            
+            if not system or not filename:
+                self.send_json({"error": "Missing parameters"}, status=400)
+                return
+                
+            MEMCARDS_DIRS = {
+                "psx_duck": "duckstation/saves",
+                "psx_retro": "retroarch/saves",
+                "ps2_pcsx2": "pcsx2/saves",
+                "gc_dolphin": "dolphin/GC",
+                "psp_ppsspp": "ppsspp/saves"
+            }
+            if system not in MEMCARDS_DIRS:
+                self.send_json({"error": "Invalid system"}, status=400)
+                return
+                
+            saves_root = find_saves_root()
+            dest_dir = os.path.join(saves_root, MEMCARDS_DIRS[system])
+            os.makedirs(dest_dir, exist_ok=True)
+            
+            real_dest_dir = dest_dir
+            
+            if not is_path_inside(dest_dir, saves_root):
+                self.send_json({"error": "Access Denied"}, status=403)
+                return
+                
+            filename = os.path.basename(filename)
+            dest_file = os.path.join(real_dest_dir, filename)
+            
+            try:
+                remaining = content_length
+                with open(dest_file, "wb") as f:
+                    while remaining > 0:
+                        chunk_size = min(remaining, 65536)
+                        chunk = self.rfile.read(chunk_size)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        remaining -= len(chunk)
+                
+                self.send_json({"status": "success", "filename": filename})
+            except Exception as e:
+                self.send_json({"error": str(e)}, status=500)
+
         elif path == "/api/bios/upload":
             target_rel_path = query.get("target_rel_path", [None])[0]
             if not target_rel_path:
@@ -1458,13 +2222,19 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                     if os.path.exists(shader_path) and os.path.isdir(shader_path):
                         real_shader = os.path.realpath(shader_path)
                         if real_shader.endswith(f"/shadercache/{appid}"):
-                            shutil.rmtree(real_shader)
+                            try:
+                                shutil.rmtree(real_shader)
+                            except Exception as e:
+                                print(f"Error deleting shadercache for {appid}: {e}", file=sys.stderr)
                             
                     compat_path = os.path.join(base_path, "compatdata", appid)
                     if os.path.exists(compat_path) and os.path.isdir(compat_path):
                         real_compat = os.path.realpath(compat_path)
                         if real_compat.endswith(f"/compatdata/{appid}"):
-                            shutil.rmtree(real_compat)
+                            try:
+                                shutil.rmtree(real_compat)
+                            except Exception as e:
+                                print(f"Error deleting compatdata for {appid}: {e}", file=sys.stderr)
                             
                 if manifest_found:
                     self.send_json({"status": "success"})
@@ -1533,7 +2303,10 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
 
 def main():
     os.makedirs(WEB_DIR, exist_ok=True)
-    port = 8000
+    try:
+        port = int(os.environ.get("DECKBOARD_PORT", "8000"))
+    except ValueError:
+        port = 8000
     server_address = ('', port)
     
     get_cpu_usage()
