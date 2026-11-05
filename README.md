@@ -9,6 +9,13 @@ Desde el navegador de tu móvil o PC puedes ver el estado de la consola, gestion
 
 ---
 
+## 📱 Interfaz
+
+* **Pensada para el móvil:** en pantallas estrechas el menú se convierte en un panel lateral que se abre con el botón ☰ (se cierra tocando fuera o con `Esc`) y todo el contenido pasa a una sola columna.
+* **Menú agrupado:** Sistema · Emulación · Steam · Ayuda.
+* **Enlaces directos a cada pestaña:** la URL recuerda dónde estás (`http://<IP>:8000/#roms`, `#bios`, `#control`...), así que recargar o guardar en favoritos te lleva a la misma sección.
+* **Gestor de ROMs limpio:** solo muestra las consolas que tienen juegos (casilla "Mostrar consolas vacías" para ver el resto), deja al final las carpetas de utilidades de EmuDeck y abre directamente la primera consola.
+
 ## ✨ Funciones (por pestaña)
 
 | Pestaña | Qué hace |

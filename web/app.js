@@ -26,6 +26,22 @@ function formatBytes(bytes, decimals = 2) {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
 }
 
+// Mobile drawer (sidebar) handling
+const sidebarEl = document.getElementById("sidebar");
+const sidebarBackdrop = document.getElementById("sidebar-backdrop");
+const menuToggle = document.getElementById("menu-toggle");
+
+function setDrawer(open) {
+    if (!sidebarEl) return;
+    sidebarEl.classList.toggle("open", open);
+    sidebarBackdrop.classList.toggle("open", open);
+    document.body.classList.toggle("drawer-open", open);
+    if (menuToggle) menuToggle.setAttribute("aria-expanded", open ? "true" : "false");
+}
+if (menuToggle) menuToggle.addEventListener("click", () => setDrawer(!sidebarEl.classList.contains("open")));
+if (sidebarBackdrop) sidebarBackdrop.addEventListener("click", () => setDrawer(false));
+document.addEventListener("keydown", e => { if (e.key === "Escape") setDrawer(false); });
+
 // Navigation Tabs
 navItems.forEach(item => {
     item.addEventListener("click", () => {
@@ -34,8 +50,17 @@ navItems.forEach(item => {
     });
 });
 
+const VALID_TABS = Array.from(navItems).map(i => i.getAttribute("data-tab"));
+
 function switchTab(tab) {
+    if (!VALID_TABS.includes(tab)) tab = "stats";
     activeTab = tab;
+    setDrawer(false);
+    if (location.hash !== "#" + tab) history.replaceState(null, "", "#" + tab);
+    const navLabel = document.querySelector(`.nav-item[data-tab="${tab}"] span`);
+    const mobileTitle = document.getElementById("mobile-topbar-title");
+    if (mobileTitle) mobileTitle.innerText = navLabel ? navLabel.innerText : "DeckBoard";
+    window.scrollTo(0, 0);
     
     // Update menu state
     navItems.forEach(item => {
@@ -145,7 +170,8 @@ async function loadStats() {
         // Battery
         document.getElementById("val-bat-percent").innerText = `${data.battery.percent}%`;
         document.getElementById("bar-bat").style.width = `${data.battery.percent}%`;
-        document.getElementById("val-bat-status").innerText = data.battery.status;
+        const BAT_STATUS = { "Charging": "Cargando", "Discharging": "Descargando", "Not charging": "Sin cargar", "Full": "Carga completa", "Unknown": "Desconocido" };
+        document.getElementById("val-bat-status").innerText = BAT_STATUS[data.battery.status] || data.battery.status;
         document.getElementById("val-bat-health").innerText = `${data.battery.health}%`;
         
         // Battery bar color tweak based on charge percentage
@@ -203,10 +229,18 @@ async function loadConsoles() {
         
         consolesData = data.systems || [];
         renderConsoles();
+        // Open the first console with games instead of showing an empty panel
+        if (!activeConsole) {
+            // The list is already sorted with real consoles first
+            const target = document.querySelector("#console-list li:not(.loading)");
+            if (target) target.dataset.autoselect = "1", target.click();
+        }
     } catch (err) {
         listElement.innerHTML = `<li class="loading">Error al cargar sistemas: ${err.message}</li>`;
     }
 }
+
+const UTILITY_FOLDERS = ["cloud", "emulators", "desktop", "steam", "windows", "ports", "remoteplay"];
 
 function renderConsoles() {
     const listElement = document.getElementById("console-list");
@@ -214,10 +248,17 @@ function renderConsoles() {
     
     listElement.innerHTML = "";
     
-    const filtered = consolesData.filter(sys => 
-        sys.name.toLowerCase().includes(searchQuery) || 
-        sys.id.toLowerCase().includes(searchQuery)
-    );
+    const showEmpty = document.getElementById("show-empty-consoles")?.checked;
+    const emptyCount = consolesData.filter(sys => !sys.count).length;
+    const emptyLabel = document.getElementById("empty-consoles-count");
+    if (emptyLabel) emptyLabel.innerText = emptyCount ? `(${emptyCount})` : "";
+
+    // Consoles with games first; empty ones only when asked for or when searching.
+    // EmuDeck utility folders (cloud apps, launchers...) go to the end of the list.
+    const filtered = consolesData.filter(sys =>
+        (sys.name.toLowerCase().includes(searchQuery) || sys.id.toLowerCase().includes(searchQuery)) &&
+        (showEmpty || searchQuery || sys.count > 0)
+    ).sort((a, b) => (UTILITY_FOLDERS.includes(a.id.toLowerCase()) - UTILITY_FOLDERS.includes(b.id.toLowerCase())) || a.name.localeCompare(b.name));
     
     if (filtered.length === 0) {
         listElement.innerHTML = `<li class="loading">No se encontraron consolas</li>`;
@@ -234,6 +275,8 @@ function renderConsoles() {
             <span>${sys.name}</span>
             <span class="count-badge">${sys.count}</span>
         `;
+        li.tabIndex = 0;
+        li.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); li.click(); } });
         
         li.addEventListener("click", () => {
             activeConsole = sys.id;
@@ -243,6 +286,11 @@ function renderConsoles() {
             document.getElementById("roms-empty-state").style.display = "none";
             document.getElementById("roms-list-view").style.display = "flex";
             document.getElementById("active-console-title").innerText = sys.name;
+            // On phones the game list sits below the console picker: bring it into view
+            if (!li.dataset.autoselect && window.matchMedia("(max-width: 900px)").matches) {
+                document.getElementById("roms-list-view").scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+            delete li.dataset.autoselect;
             
             loadROMs(sys.id);
         });
@@ -1629,5 +1677,11 @@ function uploadMemcard(system, file) {
     xhr.send(file);
 }
 
-// Start application
-switchTab("stats");
+document.getElementById("show-empty-consoles")?.addEventListener("change", renderConsoles);
+window.addEventListener("hashchange", () => {
+    const tab = location.hash.replace("#", "");
+    if (tab && tab !== activeTab) switchTab(tab);
+});
+
+// Start application (restores the tab from the URL, e.g. http://deck:8000/#roms)
+switchTab(location.hash.replace("#", "") || "stats");

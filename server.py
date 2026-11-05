@@ -15,7 +15,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 # Define base paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(BASE_DIR, "web")
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # Global variables for caching shader scan results
 SHADER_CACHE = None
@@ -65,7 +65,16 @@ CONSOLE_NAMES = {
     "wii": "Nintendo Wii",
     "wiiu": "Nintendo Wii U",
     "xbox": "Original Xbox",
-    "bios": "System BIOS Files"
+    "bios": "System BIOS Files",
+    "n3ds": "Nintendo 3DS",
+    "3ds": "Nintendo 3DS",
+    "ps4": "PlayStation 4",
+    "model2": "Sega Model 2",
+    "xbox360": "Xbox 360",
+    "cloud": "Apps en la nube (EmuDeck)",
+    "emulators": "Lanzadores de emuladores",
+    "desktop": "Accesos de escritorio",
+    "steam": "Accesos de Steam"
 }
 
 def get_local_ip():
@@ -2315,7 +2324,7 @@ def main():
     
     local_ip = get_local_ip()
     print("=" * 60)
-    print("           DECKBOARD v1.1.0 - SERVER STARTED     ")
+    print("           DECKBOARD v1.2.0 - SERVER STARTED     ")
     print("=" * 60)
     print(f"  Local Access:   http://localhost:{port}")
     print(f"  Network Access: http://{local_ip}:{port}")
