@@ -162,6 +162,38 @@ python3 fix_psx_cues.py --apply   # crea los .cue que faltan
 
 ---
 
+## 🛠️ Ajustes de emulación que se reaplican solos
+
+EmuDeck puede deshacer algunos ajustes al actualizar o al "resetear" un emulador. La carpeta `ajustes/` contiene un script que comprueba esos ajustes y **solo corrige los que se hayan perdido**. Si todo está bien, no toca nada.
+
+| Emulador | Qué comprueba |
+|---|---|
+| **Dolphin** (Wii/GC) | En Modo Juego, Dolphin (flatpak) no recibe pulsaciones por SDL del mando virtual de Steam. El jugador 1 (Wiimote, mando de GameCube, atajos y perfiles) se pasa a `evdev/0/Microsoft X-Box 360 pad 0` con la misma asignación de botones. También quita el *widescreen hack* en los juegos de Wii que ya son 16:9. |
+| **RMG** (N64) y **mGBA** (GBA) | Usan el nombre real que Steam da al mando virtual. Ese nombre depende del idioma de Steam ("Mando de Steam Deck" en español) y lleva un espacio de no separación entre "Steam" y "Deck". |
+| **DuckStation** (PS1) | Usa la BIOS PAL (`scph5502.bin`) para los juegos europeos, si está en `bios/psx`. |
+| **Ryujinx** (Switch) | Carga automáticamente `storage/switch_actualizaciones_dlc` y desactiva la verificación de integridad, los registros de depuración y la consola. |
+| **Eden** (Switch) | Modo portátil, shaders asíncronos y `roms/switch` como carpeta de juegos. |
+| **ES-DE** | Lanza los juegos de 3DS con Azahar, si está instalado. |
+
+- Antes de modificar un fichero guarda una copia en `_respaldo_no_borrar/deckboard_ajustes/<fecha>/` y apunta el cambio en `REGISTRO_MOVIMIENTOS.txt`.
+- No toca la configuración de un emulador que esté abierto.
+
+```bash
+# Ver qué cambiaría, sin tocar nada
+python3 ~/git_proyects/DeckBoard/ajustes/aplicar_ajustes.py --simular
+
+# Aplicarlo ahora
+python3 ~/git_proyects/DeckBoard/ajustes/aplicar_ajustes.py
+
+# Que se aplique solo en cada arranque (servicio de usuario, sin sudo)
+~/git_proyects/DeckBoard/ajustes/instalar_servicio.sh
+
+# Quitar el servicio
+~/git_proyects/DeckBoard/ajustes/instalar_servicio.sh --quitar
+```
+
+---
+
 ## ❌ Desinstalación completa
 
 1. Detén y deshabilita el servicio (si lo configuraste):
