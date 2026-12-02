@@ -26,6 +26,22 @@ function formatBytes(bytes, decimals = 2) {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
 }
 
+// Mobile drawer (sidebar) handling
+const sidebarEl = document.getElementById("sidebar");
+const sidebarBackdrop = document.getElementById("sidebar-backdrop");
+const menuToggle = document.getElementById("menu-toggle");
+
+function setDrawer(open) {
+    if (!sidebarEl) return;
+    sidebarEl.classList.toggle("open", open);
+    sidebarBackdrop.classList.toggle("open", open);
+    document.body.classList.toggle("drawer-open", open);
+    if (menuToggle) menuToggle.setAttribute("aria-expanded", open ? "true" : "false");
+}
+if (menuToggle) menuToggle.addEventListener("click", () => setDrawer(!sidebarEl.classList.contains("open")));
+if (sidebarBackdrop) sidebarBackdrop.addEventListener("click", () => setDrawer(false));
+document.addEventListener("keydown", e => { if (e.key === "Escape") setDrawer(false); });
+
 // Navigation Tabs
 navItems.forEach(item => {
     item.addEventListener("click", () => {
@@ -34,8 +50,17 @@ navItems.forEach(item => {
     });
 });
 
+const VALID_TABS = Array.from(navItems).map(i => i.getAttribute("data-tab"));
+
 function switchTab(tab) {
+    if (!VALID_TABS.includes(tab)) tab = "stats";
     activeTab = tab;
+    setDrawer(false);
+    if (location.hash !== "#" + tab) history.replaceState(null, "", "#" + tab);
+    const navLabel = document.querySelector(`.nav-item[data-tab="${tab}"] span`);
+    const mobileTitle = document.getElementById("mobile-topbar-title");
+    if (mobileTitle) mobileTitle.innerText = navLabel ? navLabel.innerText : "DeckBoard";
+    window.scrollTo(0, 0);
     
     // Update menu state
     navItems.forEach(item => {
@@ -68,6 +93,9 @@ function switchTab(tab) {
         tabTitle.innerText = "Gestor de ROMs y BIOS";
         btnRefreshStats.style.display = "none";
         loadConsoles();
+    } else if (tab === "audit") {
+        tabTitle.innerText = "Auditor de Compatibilidad de ROMs";
+        btnRefreshStats.style.display = "none";
     } else if (tab === "saves") {
         tabTitle.innerText = "Gestor de Partidas Guardadas";
         btnRefreshStats.style.display = "none";
@@ -93,6 +121,14 @@ function switchTab(tab) {
         tabTitle.innerText = "Guía e Información";
         btnRefreshStats.style.display = "none";
         loadStats(); // To get current IP for SSH details
+    } else if (tab === "paths") {
+        tabTitle.innerText = "Rutas del Sistema EmuDeck";
+        btnRefreshStats.style.display = "none";
+        loadPaths();
+    } else if (tab === "memcards") {
+        tabTitle.innerText = "Gestor de Tarjetas de Memoria";
+        btnRefreshStats.style.display = "none";
+        loadMemcardSystems();
     }
 }
 
@@ -134,7 +170,8 @@ async function loadStats() {
         // Battery
         document.getElementById("val-bat-percent").innerText = `${data.battery.percent}%`;
         document.getElementById("bar-bat").style.width = `${data.battery.percent}%`;
-        document.getElementById("val-bat-status").innerText = data.battery.status;
+        const BAT_STATUS = { "Charging": "Cargando", "Discharging": "Descargando", "Not charging": "Sin cargar", "Full": "Carga completa", "Unknown": "Desconocido" };
+        document.getElementById("val-bat-status").innerText = BAT_STATUS[data.battery.status] || data.battery.status;
         document.getElementById("val-bat-health").innerText = `${data.battery.health}%`;
         
         // Battery bar color tweak based on charge percentage
@@ -192,10 +229,18 @@ async function loadConsoles() {
         
         consolesData = data.systems || [];
         renderConsoles();
+        // Open the first console with games instead of showing an empty panel
+        if (!activeConsole) {
+            // The list is already sorted with real consoles first
+            const target = document.querySelector("#console-list li:not(.loading)");
+            if (target) target.dataset.autoselect = "1", target.click();
+        }
     } catch (err) {
         listElement.innerHTML = `<li class="loading">Error al cargar sistemas: ${err.message}</li>`;
     }
 }
+
+const UTILITY_FOLDERS = ["cloud", "emulators", "desktop", "steam", "windows", "ports", "remoteplay"];
 
 function renderConsoles() {
     const listElement = document.getElementById("console-list");
@@ -203,10 +248,17 @@ function renderConsoles() {
     
     listElement.innerHTML = "";
     
-    const filtered = consolesData.filter(sys => 
-        sys.name.toLowerCase().includes(searchQuery) || 
-        sys.id.toLowerCase().includes(searchQuery)
-    );
+    const showEmpty = document.getElementById("show-empty-consoles")?.checked;
+    const emptyCount = consolesData.filter(sys => !sys.count).length;
+    const emptyLabel = document.getElementById("empty-consoles-count");
+    if (emptyLabel) emptyLabel.innerText = emptyCount ? `(${emptyCount})` : "";
+
+    // Consoles with games first; empty ones only when asked for or when searching.
+    // EmuDeck utility folders (cloud apps, launchers...) go to the end of the list.
+    const filtered = consolesData.filter(sys =>
+        (sys.name.toLowerCase().includes(searchQuery) || sys.id.toLowerCase().includes(searchQuery)) &&
+        (showEmpty || searchQuery || sys.count > 0)
+    ).sort((a, b) => (UTILITY_FOLDERS.includes(a.id.toLowerCase()) - UTILITY_FOLDERS.includes(b.id.toLowerCase())) || a.name.localeCompare(b.name));
     
     if (filtered.length === 0) {
         listElement.innerHTML = `<li class="loading">No se encontraron consolas</li>`;
@@ -223,6 +275,8 @@ function renderConsoles() {
             <span>${sys.name}</span>
             <span class="count-badge">${sys.count}</span>
         `;
+        li.tabIndex = 0;
+        li.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); li.click(); } });
         
         li.addEventListener("click", () => {
             activeConsole = sys.id;
@@ -232,6 +286,11 @@ function renderConsoles() {
             document.getElementById("roms-empty-state").style.display = "none";
             document.getElementById("roms-list-view").style.display = "flex";
             document.getElementById("active-console-title").innerText = sys.name;
+            // On phones the game list sits below the console picker: bring it into view
+            if (!li.dataset.autoselect && window.matchMedia("(max-width: 900px)").matches) {
+                document.getElementById("roms-list-view").scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+            delete li.dataset.autoselect;
             
             loadROMs(sys.id);
         });
@@ -275,10 +334,10 @@ function renderROMs() {
     filtered.forEach(rom => {
         const tr = document.createElement("tr");
         tr.innerHTML = `
-            <td style="font-weight: 500; word-break: break-all;">${rom.name}</td>
+            <td style="font-weight: 500; word-break: break-all;">${rom.name}${rom.is_dir ? ' <span class="badge" style="background: rgba(255,255,255,0.1); font-size: 0.7rem;">carpeta</span>' : ''}${rom.parts && rom.parts.length ? ` <span style="color: var(--text-muted); font-size: 0.8rem;">(+${rom.parts.length} pista${rom.parts.length !== 1 ? 's' : ''})</span>` : ''}</td>
             <td class="col-size">${formatBytes(rom.size)}</td>
             <td class="col-actions">
-                <button class="btn-icon" title="Eliminar juego">
+                <button class="btn-icon" title="Quitar juego (se mueve a la carpeta de respaldo)">
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
                         <polyline points="3 6 5 6 21 6"></polyline>
                         <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -288,7 +347,7 @@ function renderROMs() {
         `;
         
         tr.querySelector(".btn-icon").addEventListener("click", () => {
-            if (confirm(`¿Estás seguro de que deseas eliminar permanentemente el juego "${rom.name}"?`)) {
+            if (confirm(`¿Quitar "${rom.name}" de la biblioteca?\n\nNo se borra: se mueve a la carpeta de respaldo (_respaldo_no_borrar/eliminados_desde_deckboard) y puedes devolverlo cuando quieras.`)) {
                 deleteROM(activeConsole, rom.name);
             }
         });
@@ -306,12 +365,15 @@ async function deleteROM(system, filename) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ system, filename })
         });
-        if (!res.ok) throw new Error("Failed to delete file");
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.error || "No se pudo mover el juego");
+        }
         
         loadROMs(system);
         loadConsoles();
     } catch (err) {
-        alert("Error al eliminar el archivo: " + err.message);
+        alert("Error al quitar el juego: " + err.message);
     }
 }
 
@@ -1294,5 +1356,332 @@ window.loadGamesSpace = loadGamesSpace;
 window.cleanGameCache = cleanGameCache;
 window.uninstallGame = uninstallGame;
 
-// Start application
-switchTab("stats");
+// --- AUDIT ROMS TAB LOGIC ---
+let currentAuditIssues = [];
+
+async function scanAudit() {
+    const btn = document.getElementById("btn-scan-audit");
+    const tbody = document.getElementById("audit-table-body");
+    const resultsDiv = document.getElementById("audit-results");
+    const countSpan = document.getElementById("audit-count");
+    
+    btn.disabled = true;
+    btn.innerText = "Escaneando...";
+    resultsDiv.style.display = "none";
+    currentAuditIssues = [];
+    
+    try {
+        const res = await fetch("/api/roms/audit");
+        if (!res.ok) throw new Error("Error al escanear ROMs");
+        const data = await res.json();
+        
+        currentAuditIssues = data.issues || [];
+        
+        tbody.innerHTML = "";
+        if (currentAuditIssues.length === 0) {
+            tbody.innerHTML = `<tr><td colspan="3" style="text-align: center; color: var(--success); padding: 2rem;">¡Todo perfecto! No se encontraron problemas de compatibilidad.</td></tr>`;
+            document.getElementById("btn-fix-audit").style.display = "none";
+        } else {
+            const fixableCount = currentAuditIssues.filter(i => i.fixable).length;
+            document.getElementById("btn-fix-audit").style.display = fixableCount > 0 ? "inline-flex" : "none";
+            currentAuditIssues.forEach(issue => {
+                const tr = document.createElement("tr");
+                const tag = issue.fixable
+                    ? '<span class="badge" style="background: rgba(0,200,120,0.2); margin-left: 0.4rem;">reparable</span>'
+                    : '<span class="badge" style="background: rgba(255,255,255,0.08); margin-left: 0.4rem;">manual</span>';
+                tr.innerHTML = `
+                    <td><span class="badge" style="background: rgba(255,255,255,0.1)">${issue.system}</span></td>
+                    <td style="word-break: break-all;">${issue.filename}</td>
+                    <td style="color: var(--warning);">${issue.issue}${tag}</td>
+                `;
+                tbody.appendChild(tr);
+            });
+        }
+        
+        const nFix = currentAuditIssues.filter(i => i.fixable).length;
+        countSpan.innerText = `${currentAuditIssues.length} problema(s) detectado(s) · ${nFix} reparable(s) automáticamente`;
+        resultsDiv.style.display = "block";
+    } catch (err) {
+        alert("Error: " + err.message);
+    } finally {
+        btn.disabled = false;
+        btn.innerText = "Escanear ROMs";
+    }
+}
+
+async function fixAuditIssues() {
+    if (currentAuditIssues.length === 0) return;
+    
+    const btn = document.getElementById("btn-fix-audit");
+    btn.disabled = true;
+    btn.innerText = "Reparando...";
+    
+    try {
+        const res = await fetch("/api/roms/fix_compatibility", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ items: currentAuditIssues.filter(i => i.fixable) })
+        });
+        
+        if (!res.ok) {
+            const data = await res.json();
+            throw new Error(data.error || "Error al reparar");
+        }
+        
+        const data = await res.json();
+        alert(`¡Completado! Se han reparado ${data.fixed} juegos correctamente.\nLos problemas marcados como "manual" necesitan que los revises tú.`);
+        scanAudit();
+    } catch (err) {
+        alert("Error al reparar problemas: " + err.message);
+        btn.disabled = false;
+        btn.innerText = "Reparar Compatibilidad";
+    }
+}
+
+window.scanAudit = scanAudit;
+window.fixAuditIssues = fixAuditIssues;
+
+
+// --- PATHS TAB LOGIC ---
+async function loadPaths() {
+    try {
+        const res = await fetch("/api/system/paths");
+        if (!res.ok) throw new Error("No se pudieron cargar las rutas");
+        const data = await res.json();
+        
+        document.getElementById("path-roms").innerText = data.roms;
+        document.getElementById("path-bios").innerText = data.bios;
+        document.getElementById("path-saves").innerText = data.saves;
+
+        const extra = document.getElementById("paths-extra");
+        if (extra) {
+            const rows = [
+                ["Carpeta raíz de EmuDeck", data.emulation, "Acceso rápido también desde ~/Emulation."],
+                ["Carátulas y vídeos (ES-DE)", data.media, "downloaded_media de ES-DE, organizado por consola."],
+                ["Storage (firmware, DLC, etc.)", data.storage, "Aquí están las actualizaciones y DLC de Switch (switch_actualizaciones_dlc)."],
+                ["Respaldo (nada se borra)", data.backup, "Duplicados, juegos rotos y lo que quites desde DeckBoard. REGISTRO_MOVIMIENTOS.txt indica de dónde vino cada cosa."]
+            ];
+            let html = rows.map(([title, value, desc]) => `
+                <div style="background: rgba(0,0,0,0.3); padding: 1.5rem; border-radius: var(--radius-lg); border: 1px solid rgba(255,255,255,0.05);">
+                    <h3 style="margin-bottom: 0.5rem;">${title}</h3>
+                    <p style="color: var(--text-secondary); margin-bottom: 0.5rem; font-size: 0.9rem;">${desc}</p>
+                    <code style="display: block; padding: 1rem; background: #000; border-radius: var(--radius-sm); font-family: monospace; color: #0f0; word-break: break-all;">${value}</code>
+                </div>`).join("");
+            if (data.sd_copy) {
+                const c = data.sd_copy;
+                const pct = c.total ? Math.round(c.done * 100 / c.total) : 0;
+                const state = c.active ? "en curso" : (c.done >= c.total ? "terminada" : "detenida (vuelve a lanzarla para continuar)");
+                html += `
+                <div style="background: rgba(0,0,0,0.3); padding: 1.5rem; border-radius: var(--radius-lg); border: 1px solid rgba(255,255,255,0.05);">
+                    <h3 style="margin-bottom: 0.5rem;">Copia de juegos desde la microSD: ${state}</h3>
+                    <p style="color: var(--text-secondary); margin-bottom: 0.5rem; font-size: 0.9rem;">${c.done} de ${c.total} archivos (${pct}%). ${c.last ? "Último: " + c.last : ""}</p>
+                    <div style="height: 8px; background: rgba(255,255,255,0.08); border-radius: 4px; overflow: hidden;"><div style="height: 100%; width: ${pct}%; background: var(--primary);"></div></div>
+                </div>`;
+            }
+            extra.innerHTML = html;
+        }
+    } catch (err) {
+        console.error(err);
+        document.getElementById("path-roms").innerText = "Error: " + err.message;
+        document.getElementById("path-bios").innerText = "Error: " + err.message;
+        document.getElementById("path-saves").innerText = "Error: " + err.message;
+    }
+}
+
+window.loadPaths = loadPaths;
+
+window.loadPaths = loadPaths;
+
+// --- MEMCARDS TAB LOGIC ---
+let activeMemcardSystem = null;
+let memcardSystemsData = [];
+
+function loadMemcardSystems() {
+    fetch("/api/memcards/systems")
+        .then(res => res.json())
+        .then(data => {
+            memcardSystemsData = data.systems || [];
+            renderMemcardSystems();
+        })
+        .catch(err => console.error(err));
+}
+
+function renderMemcardSystems() {
+    const list = document.getElementById("memcards-system-list");
+    list.innerHTML = "";
+    
+    memcardSystemsData.forEach(sys => {
+        const li = document.createElement("li");
+        li.innerText = sys.name;
+        if (activeMemcardSystem === sys.id) li.classList.add("active");
+        
+        li.addEventListener("click", () => {
+            activeMemcardSystem = sys.id;
+            document.querySelectorAll("#memcards-system-list li").forEach(n => n.classList.remove("active"));
+            li.classList.add("active");
+            
+            document.getElementById("memcards-empty-state").style.display = "none";
+            document.getElementById("memcards-list-view").style.display = "block";
+            document.getElementById("active-memcard-title").innerText = sys.name;
+            document.getElementById("active-memcard-path").innerText = sys.path;
+            
+            loadMemcards(sys.id);
+        });
+        
+        list.appendChild(li);
+    });
+}
+
+function loadMemcards(sysId) {
+    const tbody = document.getElementById("memcard-table-body");
+    tbody.innerHTML = `<tr><td colspan="3" style="text-align: center;"><div class="spinner"></div></td></tr>`;
+    
+    fetch(`/api/memcards/files?system=${sysId}`)
+        .then(res => res.json())
+        .then(data => {
+            if (data.error) throw new Error(data.error);
+            renderMemcards(data.files || []);
+        })
+        .catch(err => {
+            tbody.innerHTML = `<tr><td colspan="3" style="text-align: center; color: var(--danger);">Error: ${err.message}</td></tr>`;
+        });
+}
+
+function renderMemcards(files) {
+    const tbody = document.getElementById("memcard-table-body");
+    tbody.innerHTML = "";
+    
+    document.getElementById("active-memcard-badge").innerText = `${files.length} archivos`;
+    
+    if (files.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="3" style="text-align: center; color: var(--text-secondary); padding: 2rem;">No hay tarjetas de memoria aquí.</td></tr>`;
+        return;
+    }
+    
+    files.forEach(file => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+            <td>
+                <div style="display: flex; align-items: center; gap: 0.5rem;">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="var(--primary)" stroke-width="2">
+                        ${file.is_dir ? '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>' : '<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line x1="9" y1="3" x2="9" y2="21"></line><line x1="15" y1="3" x2="15" y2="21"></line>'}
+                    </svg>
+                    ${file.name}
+                </div>
+            </td>
+            <td>${file.is_dir ? 'Carpeta' : formatBytes(file.size)}</td>
+            <td style="text-align: right;">
+                <button class="btn-icon" title="Eliminar archivo">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                        <polyline points="3 6 5 6 21 6"></polyline>
+                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                    </svg>
+                </button>
+            </td>
+        `;
+        
+        tr.querySelector(".btn-icon").addEventListener("click", () => {
+            if (confirm(`¿Estás seguro de que deseas eliminar permanentemente "${file.name}"?`)) {
+                deleteMemcard(activeMemcardSystem, file.name);
+            }
+        });
+        
+        tbody.appendChild(tr);
+    });
+}
+
+async function deleteMemcard(system, filename) {
+    try {
+        const res = await fetch("/api/memcards/delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ system, filename })
+        });
+        if (!res.ok) throw new Error("Failed to delete file");
+        loadMemcards(system);
+    } catch (err) {
+        alert("Error al eliminar: " + err.message);
+    }
+}
+
+// Upload Memcard logic
+const uploadMemcardZone = document.getElementById("upload-memcard-zone");
+const fileMemcardInput = document.getElementById("file-memcard-input");
+
+uploadMemcardZone.addEventListener("click", () => fileMemcardInput.click());
+uploadMemcardZone.addEventListener("dragover", (e) => { e.preventDefault(); uploadMemcardZone.classList.add("dragover"); });
+uploadMemcardZone.addEventListener("dragleave", () => uploadMemcardZone.classList.remove("dragover"));
+uploadMemcardZone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    uploadMemcardZone.classList.remove("dragover");
+    handleMemcardFiles(e.dataTransfer.files);
+});
+
+fileMemcardInput.addEventListener("change", (e) => handleMemcardFiles(e.target.files));
+
+function handleMemcardFiles(files) {
+    if (!activeMemcardSystem) return;
+    const fileList = Array.from(files);
+    if (fileList.length === 0) return;
+    
+    document.getElementById("upload-memcard-progress-container").style.display = "block";
+    fileList.forEach(file => uploadMemcard(activeMemcardSystem, file));
+}
+
+function uploadMemcard(system, file) {
+    const list = document.getElementById("upload-memcard-list");
+    const item = document.createElement("div");
+    item.className = "upload-item";
+    
+    item.innerHTML = `
+        <div class="upload-item-header">
+            <span>${file.name}</span>
+            <span class="upload-percentage">0%</span>
+        </div>
+        <div class="upload-progress-bar">
+            <div class="upload-progress-fill" style="width: 0%"></div>
+        </div>
+    `;
+    list.appendChild(item);
+    
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/memcards/upload?system=${system}&filename=${encodeURIComponent(file.name)}`, true);
+    
+    xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) {
+            const percent = Math.round((e.loaded / e.total) * 100);
+            item.querySelector(".upload-percentage").innerText = `${percent}%`;
+            item.querySelector(".upload-progress-fill").style.width = `${percent}%`;
+        }
+    };
+    
+    xhr.onload = () => {
+        if (xhr.status === 200) {
+            item.querySelector(".upload-progress-fill").style.background = "var(--success)";
+            setTimeout(() => { item.remove(); if (list.children.length === 0) document.getElementById("upload-memcard-progress-container").style.display = "none"; }, 3000);
+            if (activeMemcardSystem === system) loadMemcards(system);
+        } else {
+            item.querySelector(".upload-progress-fill").style.background = "var(--danger)";
+            item.querySelector(".upload-percentage").innerText = "Error";
+        }
+    };
+    
+    xhr.onerror = () => {
+        item.querySelector(".upload-progress-fill").style.background = "var(--danger)";
+        item.querySelector(".upload-percentage").innerText = "Error";
+    };
+    
+    // Fallback to sending raw bytes if we can't use FormData properly, or FormData if server uses python cgi.
+    // In our new server code, it just reads raw bytes.
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.send(file);
+}
+
+document.getElementById("show-empty-consoles")?.addEventListener("change", renderConsoles);
+window.addEventListener("hashchange", () => {
+    const tab = location.hash.replace("#", "");
+    if (tab && tab !== activeTab) switchTab(tab);
+});
+
+// Start application (restores the tab from the URL, e.g. http://deck:8000/#roms)
+switchTab(location.hash.replace("#", "") || "stats");
