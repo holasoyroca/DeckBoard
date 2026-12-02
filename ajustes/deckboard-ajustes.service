@@ -1,0 +1,11 @@
+[Unit]
+Description=DeckBoard - reaplicar ajustes de emulacion que EmuDeck puede deshacer
+
+[Service]
+Type=oneshot
+# La ruta se rellena al instalar con instalar_servicio.sh
+ExecStart=/usr/bin/python3 @SCRIPT@
+Nice=10
+
+[Install]
+WantedBy=default.target
